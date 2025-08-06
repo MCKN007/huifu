@@ -1,105 +1,40 @@
 #!/bin/bash
+set -e
 
-# 确保以root权限运行
-if [ "$(id -u)" -ne 0 ]; then
-    echo "请使用root权限运行此脚本: sudo bash $0"
-    exit 1
-fi
+# 1. 环境检测（确保 root & 6.12 内核）
+if [ "$(id -u)" -ne 0 ]; then echo "需 root 权限：sudo $0"; exit 1; fi
+if uname -r | grep -qv "6.12"; then echo "仅适配 6.12 内核，当前内核：$(uname -r)"; exit 1; fi
 
-# 定义颜色输出
-RED='\033[0;31m'
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-NC='\033[0m'
+# 2. 暴力清理所有驱动残留
+echo "=== 暴力清理驱动残留 ==="
+pacman -Rnsdd nvidia* linux612-nvidia nvidia-utils lib32-nvidia-utils --noconfirm &>/dev/null
+rm -rf /etc/X11/xorg.conf.d/* /etc/modprobe.d/nvidia* /usr/lib/modules/6.12*/extramodules/nvidia* &>/dev/null
 
-echo -e "${YELLOW}=== 开始为Manjaro 6.12内核安装NVIDIA驱动 ===${NC}"
+# 3. 安装内核匹配的官方驱动（手动指定 550 系列，适配 40 系显卡）
+echo "=== 安装官方驱动（550 系列） ==="
+mhwd -r pci video-nvidia &>/dev/null # 先删 mhwd 残留
+pacman -S --noconfirm linux612-nvidia-550xx nvidia-utils-550xx lib32-nvidia-utils-550xx
 
-# 1. 彻底清理现有驱动
-echo -e "\n${YELLOW}=== 清理现有显卡驱动 ===${NC}"
-# 停止图形服务
-if systemctl is-active --quiet lightdm; then
-    systemctl stop lightdm
-elif systemctl is-active --quiet gdm; then
-    systemctl stop gdm
-elif systemctl is-active --quiet sddm; then
-    systemctl stop sddm
-fi
+# 4. 修复 initramfs & GRUB（强制覆盖配置）
+echo "=== 修复启动环境 ==="
+echo "blacklist nouveau" > /etc/modprobe.d/blacklist-nouveau.conf
+mkinitcpio -P &>/dev/null
+sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT.*/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash nvidia-drm.modeset=1"/' /etc/default/grub
+grub-mkconfig -o /boot/grub/grub.cfg &>/dev/null
 
-# 卸载所有NVIDIA相关包
-pacman -Rnsdd nvidia* linux[0-9]*-nvidia nvidia-utils lib32-nvidia-utils --noconfirm 2>/dev/null
-
-# 清理配置文件
-rm -rf /etc/X11/xorg.conf.d/*nvidia*.conf /etc/X11/xorg.conf 2>/dev/null
-rm -rf /etc/modprobe.d/nvidia.conf /etc/modprobe.d/blacklist-nouveau.conf 2>/dev/null
-
-# 移除开源驱动
-pacman -Rnsdd xf86-video-nouveau --noconfirm 2>/dev/null
-
-# 2. 更新系统并安装必要依赖
-echo -e "\n${YELLOW}=== 更新系统并安装依赖 ===${NC}"
-pacman -Syu --noconfirm
-pacman -S --noconfirm linux612-nvidia nvidia-utils lib32-nvidia-utils nvidia-settings opencl-nvidia lib32-opencl-nvidia
-
-# 3. 配置NVIDIA驱动
-echo -e "\n${YELLOW}=== 配置NVIDIA驱动 ===${NC}"
-
-# 创建模块配置
-tee /etc/modprobe.d/nvidia.conf << EOF
-blacklist nouveau
-blacklist rivafb
-blacklist nvidiafb
-blacklist rivatv
-blacklist amdgpu
-options nvidia-drm modeset=1
-options nvidia "NVreg_DynamicPowerManagement=0x02"
+# 5. 双显卡热修复（针对 AMD+NVIDIA 混合架构）
+echo "=== 双显卡兼容补丁 ==="
+pacman -S --noconfirm optimus-manager
+cat > /etc/optimus-manager/optimus-manager.conf <<EOF
+[optimus]
+switching=none
+pci_power_control=yes
+pci_remove=yes
+pci_reset=function_level
 EOF
 
-# 创建Xorg配置
-tee /etc/X11/xorg.conf.d/10-nvidia.conf << EOF
-Section "Module"
-    Load "modesetting"
-EndSection
-
-Section "Device"
-    Identifier "NVIDIA Card"
-    Driver "nvidia"
-    VendorName "NVIDIA Corporation"
-    BusID "PCI:1:0:0"
-    Option "AllowEmptyInitialConfiguration"
-    Option "PrimaryGPU" "yes"
-EndSection
-EOF
-
-# 4. 配置混合显卡（针对你的双显卡配置）
-echo -e "\n${YELLOW}=== 配置混合显卡支持 ===${NC}"
-pacman -S --noconfirm nvidia-prime optimus-manager
-
-# 5. 更新GRUB和启动镜像
-echo -e "\n${YELLOW}=== 更新系统配置 ===${NC}"
-# 备份并修改GRUB配置
-cp /etc/default/grub /etc/default/grub.bak_nvidia
-sed -i 's/GRUB_CMDLINE_LINUX_DEFAULT="[^"]*"/GRUB_CMDLINE_LINUX_DEFAULT="quiet splash nvidia-drm.modeset=1 acpi_backlight=vendor"/' /etc/default/grub
-
-# 更新GRUB
-if [ -d /sys/firmware/efi ]; then
-    grub-mkconfig -o /boot/grub/grub.cfg
-else
-    grub-mkconfig -o /boot/grub/grub.cfg
-fi
-
-# 重新生成initramfs
-mkinitcpio -P
-
-echo -e "\n${GREEN}=== NVIDIA驱动安装完成 ===${NC}"
-echo "已安装适用于6.12内核的完整NVIDIA驱动套件，包括："
-echo "- 显卡驱动核心组件"
-echo "- 实用工具和设置程序"
-echo "- 混合显卡支持"
-echo "- OpenCL计算支持"
-
-read -p "是否立即重启系统以应用更改? (y/n) " -n 1 -r
-echo
-if [[ $REPLY =~ ^[Yy]$ ]]; then
-    echo -e "${YELLOW}重启中...${NC}"
-    reboot
-fi
+# 6. 强制重启（最后一搏）
+echo "=== 修复完成，强制重启 ==="
+echo "若仍黑屏，开机按 E 编辑 GRUB，删除 'quiet splash' 替换为 'nomodeset' 临时启动"
+read -p "是否立即重启？(y/n): " ans
+if [[ $ans == "y" ]]; then reboot; fi
